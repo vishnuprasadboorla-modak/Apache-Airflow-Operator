@@ -162,6 +162,8 @@ class YeeduHook(BaseHook):
         """
         attempts_failure: int = 0
         response = None
+        # Reason for the most recent failed attempt, added to the final error
+        last_error: Optional[str] = None
 
         # Ensure session headers are up to date before each request
         if self.auth_token and 'Authorization' not in self.session.headers:
@@ -205,22 +207,24 @@ class YeeduHook(BaseHook):
                         return response
                     else:
                         attempts_failure += 1
+                        last_error = f"status {response.status_code}: {response.text}"
                         self.log.warning(
                             f"API request failed with status {response.status_code}: {response.text} (attempt {attempts_failure}/{max_attempts})")
 
-                        self.log.info(f"Retrying in {delay} seconds...")
-                        time.sleep(delay)
-
                 except Exception as e:
                     attempts_failure += 1
+                    last_error = f"{type(e).__name__}: {e}"
                     self.log.warning(
                         f"API request failed due to exception: {e} (attempt {attempts_failure}/{max_attempts})")
+
+                # No wait after the final attempt
+                if attempts_failure < max_attempts:
                     self.log.info(f"Retrying in {delay} seconds...")
                     time.sleep(delay)
 
             error_message = f"API request failed after {max_attempts} attempts"
-            if response is not None:
-                error_message += f": {response.text}"
+            if last_error:
+                error_message += f". Last error: {last_error}"
 
             raise AirflowException(error_message)
 
