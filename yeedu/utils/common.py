@@ -7,7 +7,7 @@ import logging
 import re
 from datetime import timedelta
 from collections.abc import Sequence
-from typing import Any, Dict
+from typing import Any, Dict, List, Optional
 
 from airflow.utils.trigger_rule import TriggerRule
 
@@ -284,6 +284,20 @@ def _eval_current_task_token(token: str, task_meta: Dict[str, Any]) -> Any:
     return None
 
 
+def _iteration_indexes(task_id: str, context: Dict[str, Any]) -> Optional[List[int]]:
+    """Map indexes of a for-each inner (mapped) task in this run, [] when it has none; None when the task is not mapped."""
+    dag, ti = context.get("dag"), context.get("ti")
+    try:
+        if dag is None or ti is None or not dag.has_task(task_id) or type(dag.get_task(task_id)).__name__ != "MappedOperator":
+            return None
+        states = (ti.get_task_states(dag_id=ti.dag_id, task_ids=[task_id], run_ids=[ti.run_id]) or {}).get(ti.run_id, {})
+    except Exception as e:
+        log.warning("Could not read the iterations of task '%s': %s", task_id, e)
+        return None
+    pattern = re.compile(rf"^{re.escape(task_id)}_(\d+)$")
+    return sorted(int(m.group(1)) for key in states if (m := pattern.match(key)))
+
+
 def _eval_other_task_token(token: str, context: Dict[str, Any]) -> Any:
     """
     Evaluate tokens for other tasks.
@@ -304,8 +318,18 @@ def _eval_other_task_token(token: str, context: Dict[str, Any]) -> Any:
         if field == "values":
             ti = context.get("ti")
             if ti:
-                value = _decode_task_value(ti.xcom_pull(task_ids=task_id, key=key))
+                raw = ti.xcom_pull(task_ids=task_id, key=key)
+                indexes = _iteration_indexes(task_id, context)
+                # Airflow returns only the iterations that set the value; when some did not, read them by index so each
+                # iteration keeps its place and a missing one is null (as in Databricks)
+                found = len(raw) if isinstance(raw, list) else 0
+                if indexes and found < len(indexes):
+                    raw = ti.xcom_pull(task_ids=task_id, key=key, map_indexes=indexes)
+                value = _decode_task_value(raw)
                 if value is None or (isinstance(value, list) and all(item is None for item in value)):
+                    # A for-each over an empty list has no iterations, so its values are an empty list (as in Databricks)
+                    if indexes == []:
+                        return []
                     raise TaskValueNotFoundError(f"Task value referenced by 'tasks.{task_id}.values.{key}' was not found")
                 return value
         return None
@@ -314,6 +338,13 @@ def _eval_other_task_token(token: str, context: Dict[str, Any]) -> Any:
     if len(parts) == 3:
         _, task_id, field = parts
         if field in ("result_state", "run_id", "execution_count"):
+            # e.g. a for-each in a DAG saved before for-each tasks had their own task instance
+            dag = context.get("dag") if context else None
+            if dag is not None and hasattr(dag, "has_task") and not dag.has_task(task_id):
+                raise ReferenceResolutionError(
+                    f"Task '{task_id}' referenced by 'tasks.{task_id}.{field}' is not part of this pipeline run. "
+                    f"Save the pipeline again to update it, then rerun."
+                )
             info = get_other_task_info(task_id, context)
             return info["state" if field == "result_state" else field]
         return None

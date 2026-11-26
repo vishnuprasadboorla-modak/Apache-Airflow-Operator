@@ -14,6 +14,9 @@ log = logging.getLogger(__name__)
 # Airflow 3's task SDK cannot read another task instance's id or try number directly.
 TASK_RUN_ID_XCOM_KEY = "yeedu_task_run_id"
 TASK_EXECUTION_COUNT_XCOM_KEY = "yeedu_task_execution_count"
+# The outcome a for-each task records when it fails ('failed' or 'upstream_failed'): Airflow cannot set upstream_failed on a task from inside it
+TASK_RESULT_STATE_XCOM_KEY = "yeedu_task_result_state"
+FOR_EACH_OPERATOR_NAME = "YeeduForEachOperator"
 
 
 def _iso_utc_millis(dt) -> str:
@@ -206,6 +209,13 @@ def _other_task_state(ti, task_id: str) -> Optional[str]:
     return str(getattr(state, "value", state)) if state is not None else None
 
 
+def _is_for_each_task(dag, task_id: str) -> bool:
+    try:
+        return dag is not None and dag.has_task(task_id) and type(dag.get_task(task_id)).__name__ == FOR_EACH_OPERATOR_NAME
+    except Exception:
+        return False
+
+
 def get_other_task_info(task_id: str, context: Dict[str, Any]) -> Dict[str, Any]:
     """
     Facts about another task in the same dag run, for {{ tasks.<name>.result_state / run_id / execution_count }}.
@@ -218,6 +228,9 @@ def get_other_task_info(task_id: str, context: Dict[str, Any]) -> Dict[str, Any]
     ti = context.get("ti")
     if ti is not None:
         info["state"] = _other_task_state(ti, task_id)
+        if info["state"] == "failed" and _is_for_each_task(context.get("dag"), task_id):
+            # Only a failed for-each can have recorded another outcome (upstream_failed), so no extra call for other states
+            info["state"] = _pull_xcom_scalar(ti, task_id, TASK_RESULT_STATE_XCOM_KEY) or info["state"]
         info["run_id"] = _pull_xcom_scalar(ti, task_id, TASK_RUN_ID_XCOM_KEY)
         info["execution_count"] = _pull_xcom_scalar(ti, task_id, TASK_EXECUTION_COUNT_XCOM_KEY)
 
