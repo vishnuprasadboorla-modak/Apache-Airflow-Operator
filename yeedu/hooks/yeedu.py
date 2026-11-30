@@ -765,6 +765,59 @@ class YeeduHook(BaseHook):
     # Phase 4 — Pipeline cluster promotion helpers
     # -------------------------------------------------------------------------
 
+    def get_workspace_cluster_ids(self, workspace_id: int):
+        """
+        Clusters the workspace can run on: attached to it and enabled (the list the pipeline UI offers).
+        Returns a set of cluster ids, or None when the list could not be read (then no cluster is skipped for it).
+        """
+        url = self.base_url + f"ac/workspace/{workspace_id}/clusters"
+        try:
+            resp = self._api_request('GET', url, params={'enable': 'true', 'all': 'true'}, max_attempts=2, delay=5)
+            if resp.status_code != 200:
+                raise AirflowException(f"status {resp.status_code}: {resp.text}")
+            return {
+                int(row['cluster_info']['cluster_id'])
+                for row in resp.json() or []
+                if (row.get('cluster_info') or {}).get('cluster_id') is not None
+            }
+        except Exception as e:
+            self.log.warning(f"Could not read the clusters of workspace {workspace_id}; no fallback cluster is skipped for availability: {e}")
+            return None
+
+    def get_run_cluster_id(self, run_id: int, run_type: str):
+        """Cluster a job run ('job') or notebook run ('notebook') ran on, or None if it cannot be read."""
+        try:
+            if run_type == 'notebook':
+                resp = self._api_request('GET', self.base_url + f"workspace/{self.workspace_id}/notebook/run/{run_id}", max_attempts=2, delay=5)
+                conf = resp.json().get('notebook_conf') if resp.status_code == 200 else None
+            else:
+                resp = self.get_job_status(run_id)
+                conf = resp.json().get('job_conf') if resp.status_code == 200 else None
+            cluster_id = ((conf or {}).get('cluster_info') or {}).get('cluster_id')
+            return int(cluster_id) if cluster_id is not None else None
+        except Exception as e:
+            self.log.warning(f"Could not read the cluster of run {run_id}: {e}")
+            return None
+
+    def next_fallback_cluster_index(self, cluster_ids: list, start_index: int, clusters_tried: list, usable_cluster_ids=None):
+        """
+        Index of the next fallback cluster to try, from start_index on, or None when none is left.
+        Skips a cluster an earlier attempt already ran on, and one the workspace can no longer use
+        (detached or disabled); each skip is logged so the run log says why a listed cluster was not used.
+        Example: own cluster 1086 failed, cluster_ids=[1086, 1096, 1109], 1109 detached → 1086 skipped, 1096 tried.
+        """
+        tried = set(clusters_tried or [])
+        for index in range(max(start_index, 0), len(cluster_ids or [])):
+            cluster_id = cluster_ids[index]
+            if cluster_id in tried:
+                self.log.info(f"Skipping fallback cluster {cluster_id}: an earlier attempt of this task already ran on it")
+                continue
+            if usable_cluster_ids is not None and cluster_id not in usable_cluster_ids:
+                self.log.info(f"Skipping fallback cluster {cluster_id}: it is no longer available to workspace {self.workspace_id} (detached or disabled)")
+                continue
+            return index
+        return None
+
     def get_pipeline(self, workspace_id: int, pipeline_id: int) -> dict:
         """Fetch the current pipeline spec (GET /workspace/{workspace_id}/pipeline/{pipeline_id})."""
         url = self.base_url + f"workspace/{workspace_id}/pipeline/{pipeline_id}"
@@ -1019,7 +1072,7 @@ class YeeduHook(BaseHook):
 
     def promote_pipeline_task_cluster(self, workspace_id: int, pipeline_id: int,
                                       task_key: str, successful_cluster_id: int,
-                                      clusters_tried: list):
+                                      clusters_tried: list, usable_cluster_ids=None):
         """
         After a successful cluster bump in a pipeline run, persist the working cluster
         to the pipeline task so future runs start directly on it.
@@ -1029,6 +1082,9 @@ class YeeduHook(BaseHook):
 
         Example: cluster_ids=[1,2,3,4], success on 3, clusters_tried=[1,2,3]
         Result:  task_cluster_id=3, cluster_ids=[4]
+
+        usable_cluster_ids: clusters the workspace can still use. A fallback it can no longer use (detached or
+        disabled since the pipeline was saved) is removed too, because the save rejects it and it can never run.
         """
         self.log.info(
             f"Promoting cluster {successful_cluster_id} to task_cluster_id "
@@ -1062,7 +1118,12 @@ class YeeduHook(BaseHook):
 
                 task['task_cluster'] = {'cluster_id': successful_cluster_id}
                 old_cluster_ids = task.get('cluster_ids') or []
-                task['cluster_ids'] = [cid for cid in old_cluster_ids if cid not in tried_set]
+                unusable = [cid for cid in old_cluster_ids
+                            if cid not in tried_set and usable_cluster_ids is not None and cid not in usable_cluster_ids]
+                for cid in unusable:
+                    self.log.info(
+                        f"Removing fallback cluster {cid} from task '{task_key}': it is no longer available to workspace {workspace_id}")
+                task['cluster_ids'] = [cid for cid in old_cluster_ids if cid not in tried_set and cid not in unusable]
                 task_found = True
                 self.log.info(
                     f"Task '{task_key}': task_cluster_id={successful_cluster_id}, "

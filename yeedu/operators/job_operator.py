@@ -291,16 +291,22 @@ class YeeduJobRunOperator:
                 self.hook.set_headers({'Authorization': f'Bearer {user_token}'})
                 self.hook.session.headers.update(self.hook.get_headers())
 
+            # Clusters the workspace can use (None = unknown) and the clusters this task's attempts ran on
+            usable_cluster_ids = None
+            clusters_tried = []
             if self.cluster_ids:
                 self.log.info(
                     f"Cluster bump enabled, planned clusters in order: {self.cluster_ids}"
                 )
+                usable_cluster_ids = self.hook.get_workspace_cluster_ids(self.workspace_id)
 
             # First attempt: run using the job's current cluster binding
             self.log.info(
                 f"Running job {self.job_id} on the existing cluster configuration"
             )
             success, run_id, job_status, exception = self.run_job(context=context, use_master_token_flow=use_master_token_flow)
+            if self.cluster_ids and run_id is not None:
+                clusters_tried.append(self.task_cluster_id if self.task_cluster_id is not None else self.hook.get_run_cluster_id(run_id, 'job'))
 
             # If job succeeded, we're done
             if success:
@@ -333,16 +339,21 @@ class YeeduJobRunOperator:
                     f"Job failed with status: {job_status}"
                 )
 
-            # Try on subsequent clusters
-            total_attempts = len(available_clusters)
-            for attempt, cluster_id in enumerate(available_clusters, start=1):
+            # Try the next fallback clusters, skipping ones already tried or no longer usable by the workspace
+            attempt = 0
+            next_index = self.hook.next_fallback_cluster_index(
+                available_clusters, 0, clusters_tried, usable_cluster_ids)
+            while next_index is not None:
+                cluster_id = available_clusters[next_index]
+                attempt += 1
                 self.log.info(
-                    f"Cluster bump attempt {attempt}/{total_attempts}: switching to cluster {cluster_id}"
+                    f"Cluster bump attempt {attempt}: switching to cluster {cluster_id} (fallback {next_index + 1} of {len(available_clusters)})"
                 )
 
                 # Run job on this cluster
                 success, run_id, job_status, exception = self.run_job(
                     cluster_id, context=context, use_master_token_flow=use_master_token_flow)
+                clusters_tried.append(cluster_id)
 
                 # If job succeeded, we're done
                 if success:
@@ -355,34 +366,31 @@ class YeeduJobRunOperator:
                         pipeline_id = int(parts[1]) if len(parts) == 2 else None
                         task_key = context['ti'].task_id if context.get('ti') else None
                         if pipeline_id and task_key:
-                            clusters_tried = available_clusters[:attempt]
                             try:
                                 self.hook.promote_pipeline_task_cluster(
                                     self.workspace_id, pipeline_id, task_key,
-                                    cluster_id, clusters_tried)
+                                    cluster_id, [cid for cid in clusters_tried if cid is not None], usable_cluster_ids)
                             except Exception as promote_err:
                                 self.log.warning(
                                     f"Cluster promotion failed (non-fatal, job succeeded): {promote_err}")
                     return
 
-                # Check if we should continue bumping
+                # No usable fallback left: stop here; otherwise go on only if this failure can be bumped
+                next_index = self.hook.next_fallback_cluster_index(
+                    available_clusters, next_index + 1, clusters_tried, usable_cluster_ids)
+                if next_index is None:
+                    break
+
                 should_continue_bump = False
                 if job_status in ["ERROR", "TERMINATED", "STOPPED"]:
                     # Only check for cluster bump if we have a terminal failure status
                     should_continue_bump = self._should_bump_cluster_from_logs(
                         run_id
                     )
-
-                # If this is the last cluster or we shouldn't bump anymore, raise the exception
-                if attempt == total_attempts or not should_continue_bump:
-                    if attempt == total_attempts:
-                        self.log.error(
-                            "Cluster bump exhausted all configured clusters without success"
-                        )
-                    if not should_continue_bump:
-                        self.log.error(
-                            "Cluster bump stopped because the latest failure is not eligible for another bump"
-                        )
+                if not should_continue_bump:
+                    self.log.error(
+                        "Cluster bump stopped because the latest failure is not eligible for another bump"
+                    )
                     raise exception or AirflowException(
                         f"Job failed with status: {job_status}"
                     )
@@ -390,6 +398,13 @@ class YeeduJobRunOperator:
                 self.log.info(
                     f"Cluster bump will continue, preparing next cluster after failure on cluster {cluster_id}"
                 )
+
+            self.log.error(
+                "Cluster bump exhausted all configured clusters without success"
+            )
+            raise exception or AirflowException(
+                f"Job failed with status: {job_status}"
+            )
 
         except Exception as e:
             self.log.error(f"Job execution failed: {str(e)}")

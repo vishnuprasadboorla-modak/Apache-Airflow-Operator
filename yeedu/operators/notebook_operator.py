@@ -56,6 +56,10 @@ class YeeduNotebookRunOperator:
         # Cluster bump tracking
         # Start at -1 to indicate using notebook's default cluster
         self.current_cluster_index = -1
+        # Clusters the attempts of this task ran on, in order, and the clusters the workspace can use (None = unknown)
+        self.clusters_tried = []
+        self.usable_cluster_ids = None
+        self._next_cluster_cache = None
         self.should_bump_cluster = False
         self.cluster_bumped_successfully = False
         # Bump pattern from job operator
@@ -120,14 +124,34 @@ class YeeduNotebookRunOperator:
                 f"Error checking logs for cluster bump eligibility: {e}")
             return False
 
+    def _next_cluster_index(self):
+        """
+        Index of the next fallback to bump to, or None. Skips clusters already tried and ones the workspace can no
+        longer use; worked out once per attempt, so each skip is logged once.
+        """
+        key = (self.current_cluster_index, len(self.clusters_tried))
+        if not self._next_cluster_cache or self._next_cluster_cache[0] != key:
+            index = self.hook.next_fallback_cluster_index(
+                self.cluster_ids, self.current_cluster_index + 1, self.clusters_tried, self.usable_cluster_ids)
+            self._next_cluster_cache = (key, index)
+        return self._next_cluster_cache[1]
+
+    def _attempt_cluster_id(self):
+        """Cluster the current attempt runs on: the fallback being tried, the task cluster, or the notebook's own one."""
+        if self.current_cluster_index >= 0:
+            return self.cluster_ids[self.current_cluster_index]
+        if self.task_cluster_id is not None:
+            return self.task_cluster_id
+        return self.hook.get_run_cluster_id(self.run_id, 'notebook')
+
     def _can_bump_cluster(self) -> bool:
         """
-        Check if cluster bump is possible (more clusters available).
+        Check if cluster bump is possible (another usable fallback cluster is left).
 
         Returns:
             bool: True if more clusters are available for bumping, False otherwise
         """
-        return (self.cluster_ids and self.current_cluster_index < len(self.cluster_ids) - 1)
+        return bool(self.cluster_ids) and self._next_cluster_index() is not None
 
     def _should_bump_cluster_from_error(self, error_name: str, error_value: str, traceback: list) -> bool:
         """
@@ -148,11 +172,12 @@ class YeeduNotebookRunOperator:
         Update to the next cluster and restart notebook execution.
         Does NOT create new notebook - that's handled by main execution loop.
         """
-        if not self.cluster_ids or self.current_cluster_index >= len(self.cluster_ids) - 1:
+        next_index = self._next_cluster_index() if self.cluster_ids else None
+        if next_index is None:
             return False
 
         try:
-            self.current_cluster_index += 1
+            self.current_cluster_index = next_index
             new_cluster_id = self.cluster_ids[self.current_cluster_index]
 
             # Stop current notebook instance
@@ -1381,6 +1406,7 @@ class YeeduNotebookRunOperator:
             if self.cluster_ids:
                 self.log.info(
                     f"Cluster bump enabled, planned clusters in order: {self.cluster_ids}")
+                self.usable_cluster_ids = self.hook.get_workspace_cluster_ids(self.workspace_id)
                 self.log.info(
                     "Starting execution on the notebook's existing cluster configuration")
 
@@ -1391,7 +1417,7 @@ class YeeduNotebookRunOperator:
                     if self.cluster_ids and self.current_cluster_index >= 0:
                         current_cluster_id = self.cluster_ids[self.current_cluster_index]
                         self.log.info(
-                            f"Cluster bump attempt {self.current_cluster_index + 1}/{len(self.cluster_ids)}: executing notebook on cluster {current_cluster_id}")
+                            f"Cluster bump attempt {len(self.clusters_tried)}: executing notebook on cluster {current_cluster_id} (fallback {self.current_cluster_index + 1} of {len(self.cluster_ids)})")
                         # For standalone DAGs: persist working cluster to notebook record for cross-run memory
                         # For pipeline DAGs: cluster promotion handles persistence safely
                         if not self.use_master_token_flow:
@@ -1405,6 +1431,8 @@ class YeeduNotebookRunOperator:
                             "Executing notebook (no cluster bump configured)")
 
                     self.create_notebook_instance(context)
+                    if self.cluster_ids:
+                        self.clusters_tried.append(self._attempt_cluster_id())
                     self.ws = self.connect_websocket()
                     rel.dispatch()
                     time.sleep(5)
@@ -1541,11 +1569,11 @@ class YeeduNotebookRunOperator:
                             pipeline_id = int(parts[1]) if len(parts) == 2 else None
                             task_key = context['ti'].task_id if context.get('ti') else None
                             if pipeline_id and task_key:
-                                clusters_tried = self.cluster_ids[:self.current_cluster_index + 1]
+                                clusters_tried = [cid for cid in self.clusters_tried if cid is not None]
                                 try:
                                     self.hook.promote_pipeline_task_cluster(
                                         self.workspace_id, pipeline_id, task_key,
-                                        bumped_cluster_id, clusters_tried)
+                                        bumped_cluster_id, clusters_tried, self.usable_cluster_ids)
                                 except Exception as promote_err:
                                     self.log.warning(
                                         f"Cluster promotion failed (non-fatal, notebook succeeded): {promote_err}")
@@ -1590,7 +1618,7 @@ class YeeduNotebookRunOperator:
                     # Check if we should try cluster bump for this error
                     if (
                         self.cluster_ids
-                        and self.current_cluster_index < len(self.cluster_ids) - 1
+                        and self._next_cluster_index() is not None
                         and (
                             self._should_bump_cluster_from_logs(
                                 self.run_id) if self.run_id else False
@@ -1616,7 +1644,7 @@ class YeeduNotebookRunOperator:
                     raise e
 
             # If we exhausted all clusters without success
-            if self.cluster_ids and self.current_cluster_index >= len(self.cluster_ids) - 1:
+            if self.cluster_ids and self._next_cluster_index() is None:
                 self.log.error(
                     "Cluster bump exhausted all configured clusters without success")
                 raise AirflowException(
