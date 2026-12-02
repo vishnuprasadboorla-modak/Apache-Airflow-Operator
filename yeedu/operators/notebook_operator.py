@@ -88,6 +88,9 @@ class YeeduNotebookRunOperator:
         )
         self.log = logger
 
+    # Wait before reading a finished run's logs a second time, when the first read had no cluster bump pattern
+    LOG_RECHECK_DELAY_SECONDS = 30
+
     def _should_bump_cluster_from_logs(self, run_id: int) -> bool:
         """
         Inspect logs and workflow errors to decide if this failure qualifies for cluster bump.
@@ -99,23 +102,30 @@ class YeeduNotebookRunOperator:
             bool: True if error patterns indicate cluster bump would help, False otherwise
         """
         try:
-            wf_errors = "\n".join(
-                self.hook.get_notebook_workflow_errors(run_id) or [])
+            # Logs of a run that just ended can still be incomplete; when nothing matches, read them once more after a wait
+            for check in range(2):
+                if check > 0:
+                    self.log.info(
+                        f"No cluster bump pattern in the logs of run {run_id} yet; reading them again in {self.LOG_RECHECK_DELAY_SECONDS} seconds")
+                    time.sleep(self.LOG_RECHECK_DELAY_SECONDS)
 
-            if self._BUMP_PATTERN.search(wf_errors):
-                return True
+                wf_errors = "\n".join(
+                    self.hook.get_notebook_workflow_errors(run_id) or [])
 
-            stderr = self.hook.get_notebook_logs(
-                run_id, "stderr", last_n_lines=1000) or ""
+                if self._BUMP_PATTERN.search(wf_errors):
+                    return True
 
-            if self._BUMP_PATTERN.search(stderr):
-                return True
+                stderr = self.hook.get_notebook_logs(
+                    run_id, "stderr", last_n_lines=1000) or ""
 
-            stdout = self.hook.get_notebook_logs(
-                run_id, "stdout", last_n_lines=1000) or ""
+                if self._BUMP_PATTERN.search(stderr):
+                    return True
 
-            if self._BUMP_PATTERN.search(stdout):
-                return True
+                stdout = self.hook.get_notebook_logs(
+                    run_id, "stdout", last_n_lines=1000) or ""
+
+                if self._BUMP_PATTERN.search(stdout):
+                    return True
 
             return False
 
