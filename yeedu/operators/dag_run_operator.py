@@ -1,10 +1,11 @@
 from __future__ import annotations
 
 import json
+import time
 from typing import Any, Mapping
 
 # from airflow.models import BaseOperator
-from airflow.exceptions import AirflowException
+from airflow.exceptions import AirflowException, DagRunTriggerException
 from airflow.utils.context import Context
 from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOperator
 
@@ -73,6 +74,17 @@ from airflow.providers.standard.operators.trigger_dagrun import TriggerDagRunOpe
 # Prefix of the one structured log line the Yeedu task logs API returns as pipeline_run_result
 PIPELINE_RUN_RESULT_PREFIX = "Pipeline run result: "
 
+# After a child pipeline's run ends, the scheduler can list that pipeline as removed until it reads its file again
+# (about 5 minutes on a busy scheduler), so a trigger answered "not found" is tried again for up to 10 minutes
+TRIGGER_RETRY_SECONDS = 30
+TRIGGER_RETRY_LIMIT_SECONDS = 600
+
+
+def _is_dag_not_found(error):
+    # The scheduler answers 404 "DAG with dag_id: '...' not found" when the pipeline is missing or listed as removed
+    text = str(getattr(error, "error", None) or error)
+    return "not_found" in text or "not found" in text
+
 
 class YeeduDagRunOperator(TriggerDagRunOperator):
     template_fields = tuple(
@@ -105,12 +117,71 @@ class YeeduDagRunOperator(TriggerDagRunOperator):
 
         try:
             return super().execute(context)
-        except Exception as e:
-            # Airflow 3 creates the child run after this exception, so the run does not exist yet ("starting")
-            run_id = getattr(e, "dag_run_id", None)
-            if run_id:
-                self._log_pipeline_run_result(run_id, "starting", f"Starting {self._child_label()}")
-            raise
+        except DagRunTriggerException as trigger:
+            # Airflow 3 would trigger the child run after this exception and fail at once on "not found";
+            # it is triggered here instead, so that case is tried again
+            self._log_pipeline_run_result(trigger.dag_run_id, "starting", f"Starting {self._child_label()}")
+            self._trigger_child_run(trigger)
+            ti.xcom_push(key="trigger_run_id", value=trigger.dag_run_id)
+            if trigger.deferrable:
+                from airflow.providers.standard.triggers.external_task import DagStateTrigger
+                self.defer(
+                    trigger=DagStateTrigger(
+                        dag_id=trigger.trigger_dag_id,
+                        states=list(trigger.allowed_states) + list(trigger.failed_states),
+                        execution_dates=[trigger.logical_date] if trigger.logical_date else None,
+                        run_ids=[trigger.dag_run_id],
+                        poll_interval=trigger.poke_interval,
+                    ),
+                    method_name="execute_complete",
+                )
+            return self._wait_for_child_run(context, trigger)
+
+    def _trigger_child_run(self, trigger):
+        from airflow.sdk.exceptions import AirflowRuntimeError, ErrorType
+        from airflow.sdk.execution_time.comms import ErrorResponse, TriggerDagRun
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        waited = 0
+        while True:
+            try:
+                response = SUPERVISOR_COMMS.send(
+                    TriggerDagRun(
+                        dag_id=trigger.trigger_dag_id,
+                        run_id=trigger.dag_run_id,
+                        logical_date=trigger.logical_date,
+                        conf=trigger.conf,
+                        reset_dag_run=trigger.reset_dag_run,
+                    )
+                )
+            except AirflowRuntimeError as e:
+                if not _is_dag_not_found(e) or waited >= TRIGGER_RETRY_LIMIT_SECONDS:
+                    raise
+                self.log.info(
+                    "%s is not available in the scheduler right now (it is reading the pipeline again); trying again in %s seconds",
+                    self._child_label(True), TRIGGER_RETRY_SECONDS)
+                time.sleep(TRIGGER_RETRY_SECONDS)
+                waited += TRIGGER_RETRY_SECONDS
+                continue
+            if isinstance(response, ErrorResponse) and response.error == ErrorType.DAGRUN_ALREADY_EXISTS:
+                # A retry finds the run an earlier try already created; otherwise the run id is taken
+                if waited:
+                    return
+                raise AirflowException(f"{self._child_label(True)} already has a run {trigger.dag_run_id}.")
+            self.log.info("%s run %s triggered.", self._child_label(True), trigger.dag_run_id)
+            return
+
+    def _wait_for_child_run(self, context, trigger):
+        # Not deferrable (for-each): poll the child run here, then report it like a deferred run
+        from airflow.sdk.execution_time.comms import GetDagRunState
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        done = [str(getattr(s, "value", s)) for s in list(trigger.allowed_states) + list(trigger.failed_states)]
+        while True:
+            time.sleep(trigger.poke_interval)
+            state = SUPERVISOR_COMMS.send(GetDagRunState(dag_id=trigger.trigger_dag_id, run_id=trigger.dag_run_id)).state
+            if str(getattr(state, "value", state)) in done:
+                return self.execute_complete(context, (None, {"run_ids": [trigger.dag_run_id], trigger.dag_run_id: state}))
 
     def execute_complete(self, context, event):
         # Deferred runs resume here with the child run's final state; replaces Airflow's "failed with failed states" message
