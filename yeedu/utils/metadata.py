@@ -16,6 +16,8 @@ TASK_RUN_ID_XCOM_KEY = "yeedu_task_run_id"
 TASK_EXECUTION_COUNT_XCOM_KEY = "yeedu_task_execution_count"
 # The outcome a for-each task records when it fails ('failed' or 'upstream_failed'): Airflow cannot set upstream_failed on a task from inside it
 TASK_RESULT_STATE_XCOM_KEY = "yeedu_task_result_state"
+# Pipeline and task parameters as this attempt resolved them, shown on the task run page
+RESOLVED_PARAMS_XCOM_KEY = "yeedu_resolved_params"
 FOR_EACH_OPERATOR_NAME = "YeeduForEachOperator"
 
 

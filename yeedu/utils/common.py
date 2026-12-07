@@ -519,6 +519,36 @@ def resolve_all_task_params(
     return resolved
 
 
+def _has_expression(value: Any) -> bool:
+    """True when a value, or any string inside it, holds a {{ ... }} expression."""
+    if isinstance(value, str):
+        return bool(_RUNTIME_TOKEN_RE.search(value))
+    if isinstance(value, dict):
+        return any(_has_expression(v) for v in value.values())
+    if isinstance(value, (list, tuple)):
+        return any(_has_expression(v) for v in value)
+    return False
+
+
+def resolve_params_by_value(params: Dict[str, Any], context: Dict[str, Any]):
+    """
+    Resolve each parameter on its own, for the task run page.
+    Returns ({key: {value, expression, status[, error]}}, [errors]); status is STATIC, RESOLVED or UNRESOLVED,
+    and a parameter that fails to resolve does not stop the others.
+    """
+    entries, errors = {}, []
+    for key, value in (params or {}).items():
+        if not _has_expression(value):
+            entries[key] = {"value": value, "expression": None, "status": "STATIC"}
+            continue
+        try:
+            entries[key] = {"value": resolve_all_task_params({key: value}, context)[key], "expression": value, "status": "RESOLVED"}
+        except Exception as e:
+            entries[key] = {"value": None, "expression": value, "status": "UNRESOLVED", "error": str(e)}
+            errors.append(e)
+    return entries, errors
+
+
 def _eval_loop_input(context: Dict[str, Any]) -> Any:
     """
     Evaluate the loop_input token for for_each mapped tasks.

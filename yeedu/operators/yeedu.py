@@ -23,8 +23,8 @@ from airflow.exceptions import AirflowException
 from yeedu.operators.job_operator import YeeduJobRunOperator
 from yeedu.operators.notebook_operator import YeeduNotebookRunOperator
 from yeedu.operators.healthcheck_operator import YeeduHealthCheckOperator
-from yeedu.utils.metadata import TASK_RUN_ID_XCOM_KEY, TASK_EXECUTION_COUNT_XCOM_KEY
-from yeedu.utils.common import resolve_all_task_params, REFERENCE_ERRORS
+from yeedu.utils.metadata import TASK_RUN_ID_XCOM_KEY, TASK_EXECUTION_COUNT_XCOM_KEY, RESOLVED_PARAMS_XCOM_KEY, get_job_parameters
+from yeedu.utils.common import resolve_params_by_value, REFERENCE_ERRORS
 from typing import List
 from urllib.parse import urlparse
 
@@ -274,20 +274,30 @@ class YeeduOperator(BaseOperator):
         """
         Fail before the run is submitted when a task parameter references a task value, job parameter or
         task parameter that does not exist. Only checks the references; the run still resolves the values itself.
+        The pipeline and task parameters as resolved here are saved first, so the task run page can show them.
         """
         dag_params = self._param_values(getattr(context.get("dag"), "params", None))
         task_params = {
             key: value for key, value in self._param_values(self.params).items()
             if key not in dag_params or dag_params[key] != value
         }
-        try:
-            resolve_all_task_params(task_params, context)
-        except REFERENCE_ERRORS as e:
-            self.log.error(str(e))
-            raise AirflowException(str(e)) from e
-        except Exception as e:
+        pipeline_entries, _ = resolve_params_by_value(get_job_parameters(context), context)
+        task_entries, errors = resolve_params_by_value(task_params, context)
+        self._save_resolved_params(context, {"pipeline_parameters": pipeline_entries, "task_parameters": task_entries})
+        for e in errors:
+            if isinstance(e, REFERENCE_ERRORS):
+                self.log.error(str(e))
+                raise AirflowException(str(e)) from e
+        for e in errors:
             # Not a reference error (e.g. metadata lookup failed), keep the previous behaviour and run the task
             self.log.warning("Could not check task parameter references: %s", e)
+
+    def _save_resolved_params(self, context, resolved: dict) -> None:
+        """Saves the resolved parameters for the task run page; a failure here never stops the task."""
+        try:
+            context["ti"].xcom_push(key=RESOLVED_PARAMS_XCOM_KEY, value=resolved)
+        except Exception as e:
+            self.log.warning("Could not save the resolved parameters: %s", e)
 
     @staticmethod
     def _param_values(params) -> dict:
