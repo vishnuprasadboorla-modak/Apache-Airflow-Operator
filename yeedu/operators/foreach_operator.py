@@ -27,6 +27,7 @@ from airflow.models import BaseOperator
 from airflow.exceptions import AirflowException, AirflowSkipException
 from airflow.utils.trigger_rule import TriggerRule
 
+from yeedu.utils.common import run_if_met
 from yeedu.utils.metadata import TASK_RUN_ID_XCOM_KEY, TASK_EXECUTION_COUNT_XCOM_KEY, TASK_RESULT_STATE_XCOM_KEY
 
 FAILED_STATES = ("failed", "upstream_failed")
@@ -90,12 +91,15 @@ class YeeduForEachOperator(BaseOperator):
 
     ui_color = "#e8f0fe"
 
-    def __init__(self, inner_task_id: str, for_each_trigger_rule: Any = TriggerRule.ALL_SUCCESS, **kwargs):
+    def __init__(self, inner_task_id: str, for_each_trigger_rule: Any = TriggerRule.ALL_SUCCESS,
+                 run_if: Optional[str] = None, **kwargs):
         kwargs.setdefault("trigger_rule", TriggerRule.ALL_DONE)
         kwargs.setdefault("retries", 0)
         super().__init__(**kwargs)
         self.inner_task_id = inner_task_id
         self.for_each_trigger_rule = for_each_trigger_rule
+        # The run-if name (DAGs generated with apply_run_if); older DAGs pass only the trigger rule
+        self.run_if = run_if
 
     def _states(self, ti, task_ids) -> Dict[str, Any]:
         states = ti.get_task_states(dag_id=ti.dag_id, task_ids=list(task_ids), run_ids=[ti.run_id])
@@ -113,7 +117,10 @@ class YeeduForEachOperator(BaseOperator):
         if self._branch_skipped_inner(ti, upstream_ids):
             return False
         upstream_states = self._states(ti, upstream_ids)
-        return run_condition_met(self.for_each_trigger_rule, (_state_name(upstream_states.get(i)) for i in upstream_ids))
+        states = [_state_name(upstream_states.get(i)) for i in upstream_ids]
+        if self.run_if is not None:
+            return run_if_met(self.run_if, states)
+        return run_condition_met(self.for_each_trigger_rule, states)
 
     def execute(self, context):
         ti = context["ti"]

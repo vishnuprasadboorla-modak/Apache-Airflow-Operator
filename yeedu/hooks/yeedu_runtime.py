@@ -16,6 +16,7 @@ from yeedu.utils.common import (
     resolve_all_task_params,
     resolve_foreach_input,
     tr,
+    apply_run_if,
     retry_delay_from_milliseconds,
     build_job_url,
     pipeline_id_to_dag_id
@@ -126,10 +127,12 @@ class YeeduRuntimeHook(BaseHook):
             self.log.info("No task runs on the %s outcome.", outcome)
 
     def evaluate_condition(self, left: Any, op: str, right: Any, true_targets: List[str],
-                           false_targets: List[str], context: Dict[str, Any]) -> List[str]:
+                           false_targets: List[str], context: Dict[str, Any],
+                           outcome_steps: Dict[str, List[str]] | None = None) -> List[str]:
         """
         Evaluates an if/else condition, logs it like Databricks (original, resolved, outcome)
         and returns the tasks to run next. Errors still fail the task.
+        With outcome_steps it returns the hidden step of the outcome instead; the logs still name the next tasks.
         """
         symbol = CONDITION_SYMBOLS.get(op, op)
         result: Dict[str, Any] = {
@@ -156,13 +159,15 @@ class YeeduRuntimeHook(BaseHook):
         self.log.info("Expression outcome: %s", result["outcome"])
         self._log_next_tasks(targets, result["outcome"])
         self._log_branch_result(result)
-        return targets
+        return list(outcome_steps.get(result["outcome"], [])) if outcome_steps is not None else targets
 
     def evaluate_switch(self, expr: Any, case_targets: Dict[str, List[str]],
-                        default_targets: List[str], context: Dict[str, Any]) -> List[str]:
+                        default_targets: List[str], context: Dict[str, Any],
+                        outcome_steps: Dict[str, List[str]] | None = None) -> List[str]:
         """
         Evaluates a switch, logs the expression, its resolved value and the matched case,
         and returns the tasks to run next. Errors still fail the task.
+        With outcome_steps (case value or "default" -> hidden step) it returns the step of the matched case instead.
         """
         result: Dict[str, Any] = {
             "type": "switch",
@@ -196,7 +201,7 @@ class YeeduRuntimeHook(BaseHook):
         result["next_tasks"] = targets
         self._log_next_tasks(targets, result["outcome"])
         self._log_branch_result(result)
-        return targets
+        return list(outcome_steps.get(result["outcome"], [])) if outcome_steps is not None else targets
 
     def get_job_metadata(self, context: Dict[str, Any]) -> Dict[str, Any]:
         """
@@ -297,6 +302,11 @@ class YeeduRuntimeHook(BaseHook):
     def trigger_rule(name: str | None) -> TriggerRule:
         """Convert string trigger rule to TriggerRule enum."""
         return tr(name)
+
+    @staticmethod
+    def apply_run_if(task, run_if: str | None):
+        """Sets the run condition of a task: its trigger rule, plus the check before start where Airflow needs one."""
+        return apply_run_if(task, run_if)
 
     @staticmethod
     def retry_delay_from_ms(milliseconds: int | None) -> timedelta:

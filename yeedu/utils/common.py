@@ -14,7 +14,7 @@ from airflow.utils.trigger_rule import TriggerRule
 log = logging.getLogger(__name__)
 
 
-# Trigger rule mapping
+# Trigger rule mapping, used by DAG files generated before apply_run_if (kept so their behaviour does not change)
 TR_MAP = {
     "All Succeeded": TriggerRule.ALL_SUCCESS,
     "At Least One Succeeded": TriggerRule.ONE_SUCCESS,
@@ -23,6 +23,87 @@ TR_MAP = {
     "At Least One Failed": TriggerRule.ONE_FAILED,
     "All Failed": TriggerRule.ALL_FAILED,
 }
+
+# Mapping used by apply_run_if. As in Databricks, a skipped (excluded) dependency is left out of the run condition:
+# None Failed needs one success; All Done and All Failed wait for all and are finished by run_if_met before the task starts
+RUN_IF_TRIGGER_RULES = {
+    **TR_MAP,
+    "None Failed": TriggerRule.NONE_FAILED_MIN_ONE_SUCCESS,
+    "All Failed": TriggerRule.ALL_DONE,
+}
+
+# Run conditions Airflow cannot decide alone; checked by run_if_met just before the task starts
+RUN_IF_CHECKED_BEFORE_START = ("All Done", "All Failed")
+RUN_IF_FAILED_STATES = ("failed", "upstream_failed")
+
+
+def run_if_met(run_if: str | None, states) -> bool:
+    """
+    Whether a run condition holds for the states of a task's dependencies, as in Databricks: a skipped dependency
+    (a branch not taken, or a task excluded before it) is left out, and a task whose dependencies were all skipped
+    does not run. A task without dependencies always runs.
+    """
+    states = [str(getattr(s, "value", s)) if s is not None else None for s in states]
+    if not states:
+        return True
+    ran = [s for s in states if s != "skipped"]
+    failed = [s in RUN_IF_FAILED_STATES for s in ran]
+    rule = run_if or "All Succeeded"
+    if rule == "At Least One Succeeded":
+        return "success" in ran
+    if rule == "None Failed":
+        return "success" in ran and not any(failed)
+    if rule == "All Done":
+        return bool(ran)
+    if rule == "At Least One Failed":
+        return any(failed)
+    if rule == "All Failed":
+        return bool(ran) and all(failed)
+    return all(s == "success" for s in states)
+
+
+def upstream_states(ti, upstream_ids) -> List[Optional[str]]:
+    """States of the given upstream tasks in this run; a mapped upstream task gives one state per iteration."""
+    upstream_ids = sorted(upstream_ids)
+    if not upstream_ids:
+        return []
+    states = (ti.get_task_states(dag_id=ti.dag_id, task_ids=upstream_ids, run_ids=[ti.run_id]) or {}).get(ti.run_id, {})
+    found = []
+    for task_id in upstream_ids:
+        if task_id in states:
+            found.append(states[task_id])
+            continue
+        pattern = re.compile(rf"^{re.escape(task_id)}_(\d+)$")
+        found += [state for key, state in states.items() if pattern.match(key)]
+    return found
+
+
+def run_if_check(run_if: str):
+    """Pre-execute hook for a run condition Airflow cannot decide alone: skips the task when run_if_met says no."""
+    def check(context):
+        from airflow.exceptions import AirflowSkipException
+
+        task, ti = context["task"], context["ti"]
+        if not task.upstream_task_ids:
+            return
+        states = upstream_states(ti, task.upstream_task_ids)
+        if not run_if_met(run_if, states):
+            raise AirflowSkipException(
+                f"Run if '{run_if}' is not met by the dependencies ({', '.join(sorted(str(s) for s in states))}); "
+                "skipped dependencies are not counted.")
+    return check
+
+
+def apply_run_if(task, run_if: str | None):
+    """Sets the trigger rule of a run condition, plus the check before start for All Done / All Failed."""
+    run_if = run_if or "All Succeeded"
+    task.trigger_rule = RUN_IF_TRIGGER_RULES.get(run_if, TriggerRule.ALL_SUCCESS)
+    if run_if in RUN_IF_CHECKED_BEFORE_START:
+        if hasattr(task, "partial_kwargs"):  # for-each iterations get it when they are expanded
+            task.partial_kwargs["pre_execute"] = run_if_check(run_if)
+        else:
+            task._pre_execute_hook = run_if_check(run_if)
+    return task
 
 
 def tr(name: str | None) -> TriggerRule:
