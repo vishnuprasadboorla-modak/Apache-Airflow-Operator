@@ -228,7 +228,8 @@ class YeeduOperator(BaseOperator):
                 arguments=self.arguments,
                 conf=self.conf,
                 cluster_ids=self.cluster_ids,
-                logger=self.log.getChild("job_operator")
+                # Airflow 3.1+ gives operators a structlog logger, which has no getChild, so it is passed as is
+                logger=self.log
             )
             try:
                 result = job_operator.execute(context)
@@ -251,7 +252,7 @@ class YeeduOperator(BaseOperator):
                 arguments=self.arguments,
                 conf=self.conf,
                 cluster_ids=self.cluster_ids,
-                logger=self.log.getChild("notebook_operator")
+                logger=self.log
             )
             try:
                 result = notebook_operator.execute(context)
@@ -266,7 +267,7 @@ class YeeduOperator(BaseOperator):
             health_check_operator = YeeduHealthCheckOperator(
                 base_url=self.base_url,
                 connection_id=self.connection_id,
-                logger=self.log.getChild("health_check_operator")
+                logger=self.log
             )
             return health_check_operator.execute(context)
         else:
