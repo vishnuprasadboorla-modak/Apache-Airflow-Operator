@@ -1,17 +1,17 @@
-import copy
-import json
-import socket
-import threading
-import time
-import uuid
-import websocket
-import ssl
-import rel
-import signal
-import re
-from datetime import datetime, timezone
-from airflow.exceptions import AirflowException
 from yeedu.hooks.yeedu import YeeduHook
+from airflow.exceptions import AirflowException
+from datetime import datetime, timezone
+import re
+import signal
+import rel
+import ssl
+import websocket
+import uuid
+import time
+import threading
+import socket
+import json
+import copy
 
 
 class YeeduNotebookRunOperator:
@@ -53,6 +53,7 @@ class YeeduNotebookRunOperator:
         self.cell_output_data = []
         self.execution_times = {}
         self.notebook_json = {}
+        self.cells_with_saved_outputs = set()
         # Cluster bump tracking
         # Start at -1 to indicate using notebook's default cluster
         self.current_cluster_index = -1
@@ -190,6 +191,12 @@ class YeeduNotebookRunOperator:
             self.current_cluster_index = next_index
             new_cluster_id = self.cluster_ids[self.current_cluster_index]
 
+            # Track attempted clusters for email notifications
+            self.attempted_clusters.append(new_cluster_id)
+
+            # Save pending cell outputs before stopping notebook
+            self.save_pending_outputs(reason="before cluster bump")
+
             # Stop current notebook instance
             self.stop_notebook()
 
@@ -268,6 +275,7 @@ class YeeduNotebookRunOperator:
                 notebook_run_url = f"{self.base_url}tenant/{self.tenant_id}/workspace/{self.workspace_id}/run/{self.run_id}/run-metrics?type=notebook".replace(
                     f":{self.restapi_port}/api/v1", ":5173"
                 )
+                self.yeedu_run_url = notebook_run_url  # Store for email notifications
                 self.log.info(
                     "Check Yeedu notebook run status and logs here " + notebook_run_url
                 )
@@ -679,6 +687,8 @@ class YeeduNotebookRunOperator:
 
             if update_cells_response.status_code == 200:
                 self.log.info("Notebook cells updated successfully.")
+                # Track this cell as saved to prevent overwriting
+                self.cells_with_saved_outputs.add(msg_id_to_update)
                 return update_cells_response
             else:
                 raise Exception(
@@ -693,6 +703,10 @@ class YeeduNotebookRunOperator:
         try:
             if self.notebook_executed:
                 return 0
+
+            # Save any pending outputs before exiting
+            self.save_pending_outputs(reason="before exit")
+
             self.log.info(f"Notebook exited. Reason: {exit_reason}")
             self.notebook_cells.clear()
             if self.check_notebook_instance_status() in ["SUBMITTED", "RUNNING"]:
@@ -779,20 +793,6 @@ class YeeduNotebookRunOperator:
                 self.error_value = content.get("evalue", "")
                 traceback = content.get("traceback", [])
 
-                # Check if this error qualifies for cluster bump
-                if self._should_bump_cluster_from_error(self.error_name, self.error_value, traceback):
-                    if self._can_bump_cluster():
-                        self.log.info(
-                            f"Error qualifies for cluster bump: {self.error_name} - {self.error_value}")
-                        self.should_bump_cluster = True
-                        return  # Exit immediately to trigger cluster bump
-                    else:
-                        # Final cluster failure - no more clusters available
-                        self.log.error(
-                            f"Bump-eligible error occurred on final cluster: {self.error_name} - {self.error_value}")
-                        self.notebook_executed = False
-                        return  # Exit immediately to break the infinite wait
-
                 if traceback:
                     formatted_error_output = self.format_error_output(
                         traceback)
@@ -816,6 +816,23 @@ class YeeduNotebookRunOperator:
                     for tb in traceback:
                         self.log.error(tb)
 
+                # Check if this error qualifies for cluster bump (AFTER saving the error)
+                if self._should_bump_cluster_from_error(self.error_name, self.error_value, traceback):
+                    # Save error to notebook before cluster bump or final failure
+                    self.update_notebook_cells()
+
+                    if self._can_bump_cluster():
+                        self.log.info(
+                            f"Error qualifies for cluster bump: {self.error_name} - {self.error_value}")
+                        self.should_bump_cluster = True
+                        return  # Exit immediately to trigger cluster bump
+                    else:
+                        # Final cluster failure - no more clusters available
+                        self.log.error(
+                            f"Bump-eligible error occurred on final cluster: {self.error_name} - {self.error_value}")
+                        self.notebook_executed = False
+                        return  # Exit immediately to break the infinite wait
+
             elif msg_type == "execute_input":
                 content = response.get("content", {})
                 code_input = content.get("code", "")
@@ -837,6 +854,8 @@ class YeeduNotebookRunOperator:
                     if self._can_bump_cluster():
                         self.log.info(
                             f"OOM/Resource error detected in stream: {text_value[:200]}...")
+                        self.log.info(
+                            "Triggering cluster bump - outputs will be saved before restart")
                         self.should_bump_cluster = True
                     else:
                         self.log.error(
@@ -846,8 +865,21 @@ class YeeduNotebookRunOperator:
                             self.error_name = "ResourceLimitError"
                         if not self.error_value:
                             self.error_value = text_value.strip()[:500]
+
+                        # Append this output first, then save before marking as failed
+                        self.cell_output_data.append({
+                            "msg_id": msg_id,
+                            "output_type": "text",
+                            "Celloutput": text_value
+                        })
+
+                        # Save outputs BEFORE setting failed state
+                        self.save_pending_outputs(
+                            reason="final cluster resource error")
+
                         self.should_bump_cluster = False
                         self.notebook_executed = False
+                        return  # Exit early since we already appended output
 
                 self.cell_output_data.append({
                     "msg_id": msg_id,
@@ -885,6 +917,8 @@ class YeeduNotebookRunOperator:
                 if execution_state == "restarting":
                     self.log.error(
                         "Kernel restarting - marking execution as failed")
+                    # Save any pending outputs before marking as failed
+                    self.save_pending_outputs(reason="kernel restarting")
                     self.notebook_executed = False
                     if not self.error_name:
                         self.error_name = "KernelRestart"
@@ -899,7 +933,8 @@ class YeeduNotebookRunOperator:
                         msg_id, {})["endTime"] = end_time
                     if self.cell_output_data:
                         self.update_notebook_cells()
-                    elif response.get("parent_header", {}).get("msg_type", {}) != "kernel_info_request":
+                    elif (response.get("parent_header", {}).get("msg_type", {}) != "kernel_info_request"
+                          and msg_id not in self.cells_with_saved_outputs):
                         self.log.debug(
                             f"No cell output data for message id ({msg_id}), adding empty output")
                         self.cell_output_data.append({
@@ -987,6 +1022,8 @@ class YeeduNotebookRunOperator:
                 elif self.content_status == "aborted":
                     self.log.warning(
                         f"Cell execution was aborted for message id ({msg_id})")
+                    # Save any pending outputs before marking as failed
+                    self.save_pending_outputs(reason="cell execution aborted")
                     self.log.debug(
                         "Setting notebook executed flag to False due to cell abort.")
                     self.notebook_executed = False
@@ -1564,6 +1601,7 @@ class YeeduNotebookRunOperator:
                         self.cell_output_data = []
                         self.execution_times = {}
                         self.notebook_json = {}
+                        self.cells_with_saved_outputs = set()
                         # Reset execution state for fresh start
                         self.notebook_executed = True
                         self.error_name = None
@@ -1592,6 +1630,9 @@ class YeeduNotebookRunOperator:
                         return 0
 
                     # If execution failed and no cluster bump available, proceed with error handling
+                    # Save any pending outputs before cleanup
+                    self.save_pending_outputs(reason="before failure cleanup")
+
                     if self.check_notebook_instance_status() not in ["STOPPED", "TERMINATED", "ERROR"]:
                         self.log.debug(
                             "Exiting notebook due to cell execution failure.")
@@ -1668,6 +1709,8 @@ class YeeduNotebookRunOperator:
                 self.log.info(f"Error raised after the cell failed: {e}")
                 raise AirflowException(cell_error) from e
             self.log.error(f"Notebook execution failed with error:  {e}")
+            # Capture error summary for email notifications
+            self.last_error_summary = self._build_error_summary()
             raise e
         finally:
             if self.run_id is not None:

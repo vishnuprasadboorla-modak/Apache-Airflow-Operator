@@ -181,6 +181,7 @@ class YeeduJobRunOperator:
             job_run_url = f"{self.base_url}tenant/{self.tenant_id}/workspace/{self.workspace_id}/run/{run_id}/run-metrics?type=spark_job".replace(
                 f":{self.restapi_port}/api/v1", ":5173"
             )
+            self.yeedu_run_url = job_run_url
             self.log.info(
                 f"Job submitted with Run ID: {run_id}. Monitor at: {job_run_url}")
 
@@ -205,6 +206,9 @@ class YeeduJobRunOperator:
             if job_status in ["ERROR", "TERMINATED", "STOPPED"]:
                 self.log.error(
                     f"Job {run_id} failed with status: {job_status}")
+                # Capture error summary for notifications
+                self.last_error_summary = self._build_error_summary(
+                    run_id, job_log_stderr)
                 exception = AirflowException(
                     f"Job failed with status '{job_status}', logs: {job_log}")
                 return False, run_id, job_status, exception

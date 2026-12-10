@@ -23,6 +23,7 @@ setup(
         'websocket-client>=1.8.0',
         'rel>=0.4.9.19',
         'cron_descriptor',
+        'msal>=1.20.0',
     ],
     entry_points={
         # Registers the timetables with Airflow without copying files into the plugins folder

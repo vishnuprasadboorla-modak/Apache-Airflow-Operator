@@ -189,6 +189,7 @@ class YeeduHook(BaseHook):
                 return response
 
             # Normal retry logic
+            last_request_exc = None
             while attempts_failure < max_attempts:
                 try:
                     response = self.session.request(
@@ -212,6 +213,7 @@ class YeeduHook(BaseHook):
                             f"API request failed with status {response.status_code}: {response.text} (attempt {attempts_failure}/{max_attempts})")
 
                 except Exception as e:
+                    last_request_exc = e
                     attempts_failure += 1
                     last_error = f"{type(e).__name__}: {e}"
                     self.log.warning(
@@ -226,10 +228,10 @@ class YeeduHook(BaseHook):
             if last_error:
                 error_message += f". Last error: {last_error}"
 
-            raise AirflowException(error_message)
+            raise AirflowException(error_message) from last_request_exc
 
         except Exception as e:
-            raise AirflowException(f"API request error: {e}")
+            raise AirflowException(f"API request error: {e}") from e
 
     def check_token(self):
         """
@@ -275,7 +277,7 @@ class YeeduHook(BaseHook):
 
         except Exception as e:
             self.log.error(f"Failed to retrieve authentication type: {e}")
-            raise AirflowException(e)
+            raise AirflowException(e) from e
 
     def yeedu_login(self, context):
         """
@@ -452,7 +454,7 @@ class YeeduHook(BaseHook):
                 else:
                     raise AirflowException(response_json)
             else:
-                raise AirflowException(response_json)
+                raise AirflowException(response.text)
 
         except Exception as e:
             raise AirflowException(e)
