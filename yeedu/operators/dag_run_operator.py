@@ -142,6 +142,9 @@ class YeeduDagRunOperator(TriggerDagRunOperator):
         from airflow.sdk.execution_time.comms import ErrorResponse, TriggerDagRun
         from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
 
+        # A paused child's run would stay queued and the task would wait forever, so it fails now
+        if self._child_is_paused(trigger.trigger_dag_id):
+            raise AirflowException(f"{self._child_label(True)} is paused. Resume it to run it from another pipeline.")
         waited = 0
         while True:
             try:
@@ -174,20 +177,31 @@ class YeeduDagRunOperator(TriggerDagRunOperator):
             self.log.info("%s run %s triggered.", self._child_label(True), trigger.dag_run_id)
             return
 
-    def _child_exists(self, dag_id):
-        # Airflow 3.4+ finds a pipeline listed as removed but not a deleted one; older versions can't tell, so keep retrying
-        try:
-            from airflow.sdk.execution_time.comms import GetDag
-        except ImportError:
-            return True
-        from airflow.sdk.exceptions import AirflowRuntimeError
+    def _get_child_dag(self, dag_id):
+        # Airflow 3.4+ only: returns the child pipeline (also one listed as removed), or None when it was deleted
+        from airflow.sdk.execution_time.comms import GetDag
         from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
 
+        return SUPERVISOR_COMMS.send(GetDag(dag_id=dag_id))
+
+    def _child_exists(self, dag_id):
+        # Older Airflow can't tell a deleted pipeline from one listed as removed, so keep retrying there
+        from airflow.sdk.exceptions import AirflowRuntimeError
+
         try:
-            SUPERVISOR_COMMS.send(GetDag(dag_id=dag_id))
+            self._get_child_dag(dag_id)
+        except ImportError:
+            return True
         except AirflowRuntimeError as e:
             return not _is_dag_not_found(e)
         return True
+
+    def _child_is_paused(self, dag_id):
+        # Any error here (older Airflow, child not found) is left to the trigger below
+        try:
+            return getattr(self._get_child_dag(dag_id), "is_paused", False) is True
+        except Exception:
+            return False
 
     def _wait_for_child_run(self, context, trigger):
         # Not deferrable (for-each): poll the child run here, then report it like a deferred run
