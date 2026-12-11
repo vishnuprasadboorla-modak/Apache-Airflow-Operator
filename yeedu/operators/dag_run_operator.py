@@ -157,6 +157,9 @@ class YeeduDagRunOperator(TriggerDagRunOperator):
             except AirflowRuntimeError as e:
                 if not _is_dag_not_found(e) or waited >= TRIGGER_RETRY_LIMIT_SECONDS:
                     raise
+                # A deleted child pipeline is gone from the scheduler, so it fails now instead of after the retries
+                if not self._child_exists(trigger.trigger_dag_id):
+                    raise AirflowException(f"{self._child_label(True)} does not exist. It may have been deleted.") from e
                 self.log.info(
                     "%s is not available in the scheduler right now (it is reading the pipeline again); trying again in %s seconds",
                     self._child_label(True), TRIGGER_RETRY_SECONDS)
@@ -170,6 +173,21 @@ class YeeduDagRunOperator(TriggerDagRunOperator):
                 raise AirflowException(f"{self._child_label(True)} already has a run {trigger.dag_run_id}.")
             self.log.info("%s run %s triggered.", self._child_label(True), trigger.dag_run_id)
             return
+
+    def _child_exists(self, dag_id):
+        # Airflow 3.4+ finds a pipeline listed as removed but not a deleted one; older versions can't tell, so keep retrying
+        try:
+            from airflow.sdk.execution_time.comms import GetDag
+        except ImportError:
+            return True
+        from airflow.sdk.exceptions import AirflowRuntimeError
+        from airflow.sdk.execution_time.task_runner import SUPERVISOR_COMMS
+
+        try:
+            SUPERVISOR_COMMS.send(GetDag(dag_id=dag_id))
+        except AirflowRuntimeError as e:
+            return not _is_dag_not_found(e)
+        return True
 
     def _wait_for_child_run(self, context, trigger):
         # Not deferrable (for-each): poll the child run here, then report it like a deferred run
