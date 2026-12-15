@@ -63,6 +63,10 @@ class YeeduNotebookRunOperator:
         self._next_cluster_cache = None
         self.should_bump_cluster = False
         self.cluster_bumped_successfully = False
+        # Saved for email notifications
+        self.attempted_clusters = []
+        self.last_error_summary = None
+        self.yeedu_run_url = None
         # Bump pattern from job operator
         self._BUMP_PATTERN = re.compile(
             r'exit code:?\s*(?:137|143|139|134|52)|'
@@ -155,6 +159,23 @@ class YeeduNotebookRunOperator:
             return self.task_cluster_id
         return self.hook.get_run_cluster_id(self.run_id, 'notebook')
 
+    def _build_error_summary(self, run_id: int = None) -> str:
+        """Short error summary for email notifications: the cell error, else the last workflow errors or stderr lines."""
+        try:
+            if self.error_name and getattr(self, "error_value", None):
+                return f"{self.error_name}: {self.error_value}"[:1500]
+            rid = run_id or self.run_id
+            if rid:
+                wf_errors = self.hook.get_notebook_workflow_errors(rid) or []
+                if wf_errors:
+                    return "\n".join(wf_errors[-10:])[:1500]
+                stderr = self.hook.get_notebook_logs(rid, "stderr", last_n_lines=20) or ""
+                if stderr:
+                    return stderr[:1500]
+            return "No error details available"
+        except Exception as e:
+            return f"Failed to retrieve error details: {e}"
+
     def _can_bump_cluster(self) -> bool:
         """
         Check if cluster bump is possible (another usable fallback cluster is left).
@@ -219,6 +240,20 @@ class YeeduNotebookRunOperator:
 
         except Exception as e:
             self.log.error(f"Failed to bump cluster: {e}")
+            return False
+
+    def save_pending_outputs(self, reason: str = "") -> bool:
+        """Saves cell outputs not saved yet before the run is stopped or moved; returns whether anything was saved."""
+        if not self.cell_output_data:
+            return False
+        output_count = len(self.cell_output_data)
+        self.log.info(f"Saving {output_count} pending output(s){' - ' + reason if reason else ''}")
+        try:
+            self.update_notebook_cells()
+            self.log.info(f"Successfully saved {output_count} output(s)")
+            return True
+        except Exception as e:
+            self.log.error(f"Failed to save pending outputs: {e}")
             return False
 
     def create_notebook_instance(self, context=None):

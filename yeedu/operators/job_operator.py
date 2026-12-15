@@ -57,6 +57,10 @@ class YeeduJobRunOperator:
         self.run_id: Optional[Union[int, None]] = None
         # run currently being waited on; set only while it can still be running so on_kill() knows what to stop
         self._active_run_id: Optional[int] = None
+        # Saved for email notifications
+        self.attempted_clusters: List[int] = []
+        self.last_error_summary: Optional[str] = None
+        self.yeedu_run_url: Optional[str] = None
         self.log = logger
 
     # Wait before reading a finished run's logs a second time, when the first read had no cluster bump pattern
@@ -103,6 +107,18 @@ class YeeduJobRunOperator:
             self.log.warning(
                 f"Failed log analysis for cluster bump decision: {e}")
             return False
+
+    def _build_error_summary(self, run_id: int, stderr: str = None) -> str:
+        """Short error summary for email notifications: the last workflow errors, else the last stderr lines."""
+        try:
+            wf_errors = self.hook.get_job_workflow_errors(run_id) or []
+            if wf_errors:
+                return "\n".join(wf_errors[-10:])[:1500]
+            if stderr:
+                return "\n".join(stderr.strip().split('\n')[-20:])[:1500]
+            return "No error details available"
+        except Exception as e:
+            return f"Failed to retrieve error details: {e}"
 
     def run_job(self, cluster_id=None, context=None, use_master_token_flow=False) -> tuple:
         """

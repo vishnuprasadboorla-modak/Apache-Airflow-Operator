@@ -244,7 +244,14 @@ class YeeduOperator(BaseOperator):
                 logger=self.log
             )
             self._active_operator = job_operator
-            return job_operator.execute(context)
+            try:
+                result = job_operator.execute(context)
+                self._push_execution_info(ti, job_operator)
+                return result
+            except Exception:
+                # Saved on failure too, for the failure email
+                self._push_execution_info(ti, job_operator)
+                raise
         elif self.job_type == "notebook":
             notebook_operator = YeeduNotebookRunOperator(
                 base_url=self.base_url,
