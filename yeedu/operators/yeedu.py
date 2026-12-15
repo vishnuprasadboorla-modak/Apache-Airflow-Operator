@@ -308,6 +308,21 @@ class YeeduOperator(BaseOperator):
         except Exception as e:
             self.log.warning("Could not save the resolved parameters: %s", e)
 
+    def _push_execution_info(self, ti, operator) -> None:
+        """Saves the cluster attempts, error summary and run URL for email notifications; a failure here never stops the task."""
+        try:
+            attempted_clusters = getattr(operator, 'attempted_clusters', [])
+            if attempted_clusters:
+                ti.xcom_push(key='yeedu_cluster_attempts', value=attempted_clusters)
+            error_summary = getattr(operator, 'last_error_summary', None)
+            if error_summary:
+                ti.xcom_push(key='yeedu_error_summary', value=error_summary)
+            yeedu_url = getattr(operator, 'yeedu_run_url', None)
+            if yeedu_url:
+                ti.xcom_push(key='yeedu_run_url', value=yeedu_url)
+        except Exception as e:
+            self.log.warning("Could not save the run details for email notifications: %s", e)
+
     @staticmethod
     def _param_values(params) -> dict:
         """Plain key/value dict of Airflow params (ParamsDict or dict)."""
