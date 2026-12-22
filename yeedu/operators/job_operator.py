@@ -1,6 +1,7 @@
 from typing import Optional, Union, Tuple, List
 from airflow.exceptions import AirflowException
 from yeedu.hooks.yeedu import YeeduHook
+from yeedu.utils.cluster_bump_logs import wait_for_bump_pattern
 import time
 import re
 
@@ -61,14 +62,17 @@ class YeeduJobRunOperator:
         self.attempted_clusters: List[int] = []
         self.last_error_summary: Optional[str] = None
         self.yeedu_run_url: Optional[str] = None
+        # Run whose logs the cluster bump check already waited for
+        self._logs_waited_run_id: Optional[int] = None
         self.log = logger
 
-    # Wait before reading a finished run's logs a second time, when the first read had no cluster bump pattern
-    LOG_RECHECK_DELAY_SECONDS = 30
+    # A failed run that cannot be bumped: wait this long for its logs before reporting them
+    FAILED_RUN_LOG_WAIT_SECONDS = 40
 
     def _should_bump_cluster_from_logs(self, run_id: int) -> bool:
         """
         Inspect logs and workflow errors to decide if this failure qualifies for cluster bump.
+        Logs can reach Yeedu minutes after the run ends, so they are read until a pattern shows up or the wait limit passes.
 
         Args:
             run_id (int): The run ID to check logs for
@@ -76,37 +80,32 @@ class YeeduJobRunOperator:
         Returns:
             bool: True if error patterns indicate cluster bump would help, False otherwise
         """
-        try:
-            # Logs of a run that just ended can still be incomplete; when nothing matches, read them once more after a wait
-            for check in range(2):
-                if check > 0:
-                    self.log.info(
-                        f"No cluster bump pattern in the logs of run {run_id} yet; reading them again in {self.LOG_RECHECK_DELAY_SECONDS} seconds")
-                    time.sleep(self.LOG_RECHECK_DELAY_SECONDS)
+        def read_texts():
+            yield "\n".join(self.hook.get_job_workflow_errors(run_id) or [])
+            yield self.hook.get_job_logs(run_id, "stderr", last_n_lines=1000) or ""
+            yield self.hook.get_job_logs(run_id, "stdout", last_n_lines=1000) or ""
 
-                wf_errors = "\n".join(
-                    self.hook.get_job_workflow_errors(run_id) or [])
+        self._logs_waited_run_id = run_id
+        return wait_for_bump_pattern(read_texts, self._BUMP_PATTERN, run_id, self.log)
 
-                if self._BUMP_PATTERN.search(wf_errors):
-                    return True
+    def _failed_run_exception(self, run_id: int, job_status: str) -> AirflowException:
+        """Error for a run that ended in a failed status, with its logs; waits for the logs unless the bump check already did."""
+        if self._logs_waited_run_id != run_id:
+            self.log.info(f"Retrieving logs after {self.FAILED_RUN_LOG_WAIT_SECONDS} seconds sleep for run id: {run_id}")
+            time.sleep(self.FAILED_RUN_LOG_WAIT_SECONDS)
+        job_log_stdout = self.hook.get_job_logs(run_id, "stdout") or ""
+        job_log_stderr = self.hook.get_job_logs(run_id, "stderr") or ""
+        job_log = f" stdout: {job_log_stdout} stderr: {job_log_stderr}"
+        self.log.info(f"Retrieved logs for run ID: {run_id}, logs: {job_log}")
+        # Capture error summary for notifications
+        self.last_error_summary = self._build_error_summary(run_id, job_log_stderr)
+        return AirflowException(f"Job failed with status '{job_status}', logs: {job_log}")
 
-                stderr = self.hook.get_job_logs(
-                    run_id, "stderr", last_n_lines=1000) or ""
-
-                if self._BUMP_PATTERN.search(stderr):
-                    return True
-
-                stdout = self.hook.get_job_logs(
-                    run_id, "stdout", last_n_lines=1000) or ""
-
-                if self._BUMP_PATTERN.search(stdout):
-                    return True
-
-            return False
-        except Exception as e:
-            self.log.warning(
-                f"Failed log analysis for cluster bump decision: {e}")
-            return False
+    def _run_error(self, run_id, job_status) -> AirflowException:
+        """Error to raise for the last attempt: with its logs when it ended in a failed status."""
+        if run_id is not None and job_status in ["ERROR", "TERMINATED", "STOPPED"]:
+            return self._failed_run_exception(run_id, job_status)
+        return AirflowException(f"Job failed with status: {job_status}")
 
     def _build_error_summary(self, run_id: int, stderr: str = None) -> str:
         """Short error summary for email notifications: the last workflow errors, else the last stderr lines."""
@@ -208,28 +207,17 @@ class YeeduJobRunOperator:
             self._active_run_id = None
             self.log.info(f"Job {run_id} completed with status: {job_status}")
 
-            # Fetch job logs
-            self.log.info(
-                f"Retrieving logs after 40 seconds sleep for run id: {run_id}")
-            time.sleep(40)  # Ensure logs are available
-            job_log_stdout = self.hook.get_job_logs(run_id, "stdout") or ""
-            job_log_stderr = self.hook.get_job_logs(run_id, "stderr") or ""
-            job_log = f" stdout: {job_log_stdout} stderr: {job_log_stderr}"
-            self.log.info(
-                f"Retrieved logs for run ID: {run_id}, logs: {job_log}")
-
-            # Check if job was successful
+            # Check if job was successful; a failed run's logs are read later, once it is known whether it can be bumped
             if job_status in ["ERROR", "TERMINATED", "STOPPED"]:
                 self.log.error(
                     f"Job {run_id} failed with status: {job_status}")
-                # Capture error summary for notifications
-                self.last_error_summary = self._build_error_summary(
-                    run_id, job_log_stderr)
-                exception = AirflowException(
-                    f"Job failed with status '{job_status}', logs: {job_log}")
-                return False, run_id, job_status, exception
+                return False, run_id, job_status, None
 
-            # Success case
+            # Success case: logs as they are now, without waiting
+            job_log_stdout = self.hook.get_job_logs(run_id, "stdout") or ""
+            job_log_stderr = self.hook.get_job_logs(run_id, "stderr") or ""
+            self.log.info(
+                f"Retrieved logs for run ID: {run_id}, logs:  stdout: {job_log_stdout} stderr: {job_log_stderr}")
             self.log.info(f"Job {run_id} completed successfully")
             return True, run_id, job_status, None
 
@@ -345,18 +333,23 @@ class YeeduJobRunOperator:
                 )
                 return
 
-            # If job failed, check if we should attempt cluster bump
+            # If job failed, check if we should attempt cluster bump; the logs are read only when a usable fallback is left
+            fallback_left = bool(clusters) and self.hook.next_fallback_cluster_index(
+                clusters, 0, clusters_tried, usable_cluster_ids) is not None
+            if clusters and not fallback_left:
+                self.log.info("Cluster bump skipped because no usable fallback cluster is left")
+                raise exception or self._run_error(run_id, job_status)
+
             should_bump = False
-            if job_status in ["ERROR", "TERMINATED", "STOPPED"]:
-                # Only check for cluster bump if we have a terminal failure status
+            if fallback_left and job_status in ["ERROR", "TERMINATED", "STOPPED"]:
                 should_bump = self._should_bump_cluster_from_logs(run_id)
 
             if not should_bump:
-                self.log.info(
-                    "Cluster bump skipped because failure logs do not match bump criteria"
-                )
-                raise exception or AirflowException(
-                    f"Job failed with status: {job_status}")
+                if clusters:
+                    self.log.info(
+                        "Cluster bump skipped because failure logs do not match bump criteria"
+                    )
+                raise exception or self._run_error(run_id, job_status)
 
             # Start cluster bump process using remaining clusters, if any
             available_clusters = clusters
@@ -365,9 +358,7 @@ class YeeduJobRunOperator:
                 self.log.error(
                     "Cluster bump requested but no additional clusters are configured"
                 )
-                raise exception or AirflowException(
-                    f"Job failed with status: {job_status}"
-                )
+                raise exception or self._run_error(run_id, job_status)
 
             # Try the next fallback clusters, skipping ones already tried or no longer usable by the workspace
             attempt = 0
@@ -421,9 +412,7 @@ class YeeduJobRunOperator:
                     self.log.error(
                         "Cluster bump stopped because the latest failure is not eligible for another bump"
                     )
-                    raise exception or AirflowException(
-                        f"Job failed with status: {job_status}"
-                    )
+                    raise exception or self._run_error(run_id, job_status)
 
                 self.log.info(
                     f"Cluster bump will continue, preparing next cluster after failure on cluster {cluster_id}"
@@ -432,9 +421,7 @@ class YeeduJobRunOperator:
             self.log.error(
                 "Cluster bump exhausted all configured clusters without success"
             )
-            raise exception or AirflowException(
-                f"Job failed with status: {job_status}"
-            )
+            raise exception or self._run_error(run_id, job_status)
 
         except Exception as e:
             self.log.error(f"Job execution failed: {str(e)}")

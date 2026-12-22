@@ -97,7 +97,8 @@ class YeeduDagRunOperator(TriggerDagRunOperator):
         super().__init__(
             wait_for_completion=True,
             deferrable=deferrable,
-            poke_interval=60,
+            # How often the child run's state is checked; each check is one Execution API call
+            poke_interval=15,
             **kwargs,
         )
         self.loop_input = loop_input

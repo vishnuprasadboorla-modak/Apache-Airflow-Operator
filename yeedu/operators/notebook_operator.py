@@ -1,4 +1,5 @@
 from yeedu.hooks.yeedu import YeeduHook
+from yeedu.utils.cluster_bump_logs import wait_for_bump_pattern
 from airflow.exceptions import AirflowException
 from datetime import datetime, timezone
 import re
@@ -93,12 +94,10 @@ class YeeduNotebookRunOperator:
         )
         self.log = logger
 
-    # Wait before reading a finished run's logs a second time, when the first read had no cluster bump pattern
-    LOG_RECHECK_DELAY_SECONDS = 30
-
     def _should_bump_cluster_from_logs(self, run_id: int) -> bool:
         """
         Inspect logs and workflow errors to decide if this failure qualifies for cluster bump.
+        Logs can reach Yeedu minutes after the run ends, so they are read until a pattern shows up or the wait limit passes.
 
         Args:
             run_id (int): The run ID to check logs for
@@ -106,38 +105,12 @@ class YeeduNotebookRunOperator:
         Returns:
             bool: True if error patterns indicate cluster bump would help, False otherwise
         """
-        try:
-            # Logs of a run that just ended can still be incomplete; when nothing matches, read them once more after a wait
-            for check in range(2):
-                if check > 0:
-                    self.log.info(
-                        f"No cluster bump pattern in the logs of run {run_id} yet; reading them again in {self.LOG_RECHECK_DELAY_SECONDS} seconds")
-                    time.sleep(self.LOG_RECHECK_DELAY_SECONDS)
+        def read_texts():
+            yield "\n".join(self.hook.get_notebook_workflow_errors(run_id) or [])
+            yield self.hook.get_notebook_logs(run_id, "stderr", last_n_lines=1000) or ""
+            yield self.hook.get_notebook_logs(run_id, "stdout", last_n_lines=1000) or ""
 
-                wf_errors = "\n".join(
-                    self.hook.get_notebook_workflow_errors(run_id) or [])
-
-                if self._BUMP_PATTERN.search(wf_errors):
-                    return True
-
-                stderr = self.hook.get_notebook_logs(
-                    run_id, "stderr", last_n_lines=1000) or ""
-
-                if self._BUMP_PATTERN.search(stderr):
-                    return True
-
-                stdout = self.hook.get_notebook_logs(
-                    run_id, "stdout", last_n_lines=1000) or ""
-
-                if self._BUMP_PATTERN.search(stdout):
-                    return True
-
-            return False
-
-        except Exception as e:
-            self.log.warning(
-                f"Error checking logs for cluster bump eligibility: {e}")
-            return False
+        return wait_for_bump_pattern(read_texts, self._BUMP_PATTERN, run_id, self.log)
 
     def _next_cluster_index(self):
         """
